@@ -1,0 +1,13 @@
+
+.DS_Store
+build
+frameworks/
+installers/
+*.dmg
+*.pkg
+*.msi
+*.zip
+*.deb
+*.AppImage
+*.zsync
+appcast*.xml

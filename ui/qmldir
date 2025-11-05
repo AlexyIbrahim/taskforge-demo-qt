@@ -1,0 +1,8 @@
+module TaskForge
+singleton ThemeManager 1.0 ThemeManager.qml
+ScriptParameterPopup 1.0 components/ScriptParameterPopup.qml
+AICheckBox 1.0 components/AICheckBox.qml
+AIEventTriggerCard 1.0 components/AIEventTriggerCard.qml
+AICloseButton 1.0 components/AICloseButton.qml
+SectionComboBox 1.0 components/SectionComboBox.qml
+

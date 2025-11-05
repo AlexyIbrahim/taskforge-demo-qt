@@ -1,0 +1,17 @@
+<RCC>
+    <qresource prefix="/images"/>
+    <qresource prefix="/">
+        <file>images/play-button-arrowhead.png</file>
+        <file>images/pencil.png</file>
+        <file>images/app-icon.svg</file>
+        <file>images/app-icon.png</file>
+        <file>images/app-icon-16.png</file>
+        <file>images/app-icon-32.png</file>
+        <file>images/app-icon-48.png</file>
+        <file>images/app-icon-64.png</file>
+        <file>images/app-icon-128.png</file>
+        <file>images/app-icon-256.png</file>
+        <file>images/app-icon-512.png</file>
+        <file>images/app-icon.icns</file>
+    </qresource>
+</RCC>

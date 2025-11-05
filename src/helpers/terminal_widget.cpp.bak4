@@ -1,0 +1,1002 @@
+#include "terminal_widget.h"
+#include "src/core/utils/logger.h"
+#include "src/helpers/ansi_parser.h"
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QFontMetrics>
+#include <QTextDocument>
+#include <QAbstractTextDocumentLayout>
+#include <QRegularExpression>
+#include <QDebug>
+
+// Platform-specific PTY includes
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#ifdef Q_OS_MACOS
+#include <util.h>  // macOS: PTY functions are in util.h
+#else
+#include <pty.h>   // Linux: PTY functions are in pty.h
+#endif
+#endif
+
+TerminalWidget::TerminalWidget(QQuickItem *parent)
+    : QQuickPaintedItem(parent)
+    , m_processMasterFd(-1)
+    , m_scrollOffset(0)
+    , m_cursorLine(0)
+    , m_cursorColumn(0)
+    , m_isSelecting(false)
+    , m_selectionStartLine(-1)
+    , m_selectionStartCol(-1)
+    , m_selectionEndLine(-1)
+    , m_selectionEndCol(-1)
+    , m_colorScheme("dark")
+    , m_fontSize(12)
+    , m_autoScroll(true)
+    , m_lineHeight(16)
+    , m_charWidth(8)
+    , m_maxVisibleLines(100)
+    , m_cursorBlinkTimer(nullptr)
+    , m_cursorVisible(true)
+{
+    setAcceptedMouseButtons(Qt::AllButtons);
+    setFlag(ItemHasContents, true);
+    setFlag(ItemAcceptsInputMethod, true);
+    setAcceptTouchEvents(false);
+    setFiltersChildMouseEvents(false);
+    setAcceptHoverEvents(true);
+    
+    // CRITICAL: Enable focus and keyboard input for QQuickItem
+    setFocus(true);
+    setActiveFocusOnTab(true);
+    
+    // For QQuickItem, we need to set this flag to receive all mouse events
+    setFlag(ItemAcceptsDrops, false);
+    
+    // Setup font
+    m_font = QFont("Monospace", m_fontSize);
+    m_font.setStyleHint(QFont::TypeWriter);
+    m_font.setFixedPitch(true);
+    
+    updateMetrics();
+    
+    // Setup cursor blink timer (500ms interval for standard terminal blink rate)
+    m_cursorBlinkTimer = new QTimer(this);
+    m_cursorBlinkTimer->setInterval(500);
+    connect(m_cursorBlinkTimer, &QTimer::timeout, this, &TerminalWidget::onCursorBlink);
+    m_cursorBlinkTimer->start();
+    
+    qLog("TerminalWidget") << "PTY-based terminal widget initialized";
+}
+
+TerminalWidget::~TerminalWidget() {
+    // Display-only widget - no cleanup needed
+    m_processMasterFd = -1;
+}
+
+// UNUSED: bool TerminalWidget::setupPty() {
+// UNUSED: #ifdef Q_OS_UNIX
+// UNUSED:     struct winsize ws;
+// UNUSED:     ws.ws_row = visibleLineCount();
+// UNUSED:     ws.ws_col = qMax(1, static_cast<int>((width() - 10) / m_charWidth));  // Calculate actual columns based on widget width
+// UNUSED:     ws.ws_xpixel = width();
+// UNUSED:     ws.ws_ypixel = height();
+// UNUSED:     
+// UNUSED:     // Create PTY pair
+// UNUSED:     if (openpty(&m_masterFd, &m_slaveFd, nullptr, nullptr, &ws) == -1) {
+// UNUSED:         qWarning() << "Failed to create PTY:" << strerror(errno);
+// UNUSED:         return false;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     // Set non-blocking mode on master
+// UNUSED:     int flags = fcntl(m_masterFd, F_GETFL, 0);
+// UNUSED:     fcntl(m_masterFd, F_SETFL, flags | O_NONBLOCK);
+// UNUSED:     
+// UNUSED:     // Setup notifier to read from PTY master
+// UNUSED:     m_readNotifier = new QSocketNotifier(m_masterFd, QSocketNotifier::Read, this);
+// UNUSED:     connect(m_readNotifier, &QSocketNotifier::activated, this, &TerminalWidget::onReadyRead);
+// UNUSED:     
+// UNUSED:     qLog("TerminalWidget") << "PTY created successfully. Master FD:" << m_masterFd << "Slave FD:" << m_slaveFd;
+// UNUSED:     return true;
+// UNUSED: #else
+// UNUSED:     qWarning() << "PTY not supported on this platform";
+// UNUSED:     return false;
+// UNUSED: #endif
+// UNUSED: }
+// UNUSED: 
+// UNUSED: void TerminalWidget::closePty() {
+// UNUSED: #ifdef Q_OS_UNIX
+// UNUSED:     if (m_readNotifier) {
+// UNUSED:         delete m_readNotifier;
+// UNUSED:         m_readNotifier = nullptr;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     if (m_masterFd >= 0) {
+// UNUSED:         close(m_masterFd);
+// UNUSED:         m_masterFd = -1;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     if (m_slaveFd >= 0) {
+// UNUSED:         close(m_slaveFd);
+// UNUSED:         m_slaveFd = -1;
+// UNUSED:     }
+// UNUSED: #endif
+// UNUSED: }
+// UNUSED: 
+// UNUSED: bool TerminalWidget::startProcess(const QString& program, const QStringList& args) {
+// UNUSED:     qLog("TerminalWidget") << "Starting process:" << program << "with args:" << args.join(" ");
+// UNUSED:     
+// UNUSED:     if (!setupPty()) {
+// UNUSED:         qLog("TerminalWidget") << "Failed to setup PTY";
+// UNUSED:         emit processError("Failed to create PTY");
+// UNUSED:         return false;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     qLog("TerminalWidget") << "PTY setup successful. Master FD:" << m_masterFd << "Slave FD:" << m_slaveFd;
+// UNUSED:     
+// UNUSED:     m_process = new QProcess(this);
+// UNUSED:     
+// UNUSED:     // Connect signals
+// UNUSED:     connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+// UNUSED:             this, &TerminalWidget::onProcessFinished);
+// UNUSED:     connect(m_process, &QProcess::errorOccurred, this, &TerminalWidget::onProcessError);
+// UNUSED:     
+// UNUSED: #ifdef Q_OS_UNIX
+// UNUSED:     // Get the slave PTY device name
+// UNUSED:     char* slaveName = ttyname(m_slaveFd);
+// UNUSED:     if (slaveName) {
+// UNUSED:         qLog("TerminalWidget") << "Slave PTY device:" << slaveName;
+// UNUSED:         
+// UNUSED:         // Setup process to use the slave end of PTY
+// UNUSED:         m_process->setStandardInputFile(QString(slaveName));
+// UNUSED:         m_process->setStandardOutputFile(QString(slaveName));
+// UNUSED:         m_process->setStandardErrorFile(QString(slaveName));
+// UNUSED:     } else {
+// UNUSED:         qWarning() << "Failed to get slave PTY device name";
+// UNUSED:         emit processError("Failed to get PTY device name");
+// UNUSED:         closePty();
+// UNUSED:         return false;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     // Set environment for terminal
+// UNUSED:     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+// UNUSED:     env.insert("TERM", "xterm-256color");
+// UNUSED:     env.insert("COLORTERM", "truecolor");
+// UNUSED:     m_process->setProcessEnvironment(env);
+// UNUSED: #endif
+// UNUSED:     
+// UNUSED:     m_process->setProgram(program);
+// UNUSED:     m_process->setArguments(args);
+// UNUSED:     
+// UNUSED:     qLog("TerminalWidget") << "Starting QProcess...";
+// UNUSED:     m_process->start();
+// UNUSED:     
+// UNUSED:     if (!m_process->waitForStarted(5000)) {
+// UNUSED:         QString error = m_process->errorString();
+// UNUSED:         qLog("TerminalWidget") << "ERROR: Failed to start process:" << error;
+// UNUSED:         emit processError(error);
+// UNUSED:         closePty();
+// UNUSED:         return false;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     qLog("TerminalWidget") << "✅ Process started successfully!";
+// UNUSED:     emit processStarted();
+// UNUSED:     return true;
+// UNUSED: }
+// UNUSED: 
+// UNUSED: void TerminalWidget::stopProcess(bool graceful) {
+// UNUSED:     if (!m_process || m_process->state() == QProcess::NotRunning) {
+// UNUSED:         return;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     if (graceful) {
+// UNUSED:         qLog("TerminalWidget") << "Terminating process gracefully";
+// UNUSED:         m_process->terminate();
+// UNUSED:     } else {
+// UNUSED:         qLog("TerminalWidget") << "Killing process";
+// UNUSED:         m_process->kill();
+// UNUSED:     }
+// UNUSED: }
+// UNUSED: 
+// UNUSED: bool TerminalWidget::isProcessRunning() const {
+// UNUSED:     return m_process && m_process->state() != QProcess::NotRunning;
+// UNUSED: }
+// UNUSED: 
+// UNUSED: void TerminalWidget::onReadyRead() {
+// UNUSED: #ifdef Q_OS_UNIX
+// UNUSED:     if (m_masterFd < 0) return;
+// UNUSED:     
+// UNUSED:     char buffer[4096];
+// UNUSED:     ssize_t bytesRead = read(m_masterFd, buffer, sizeof(buffer) - 1);
+// UNUSED:     
+// UNUSED:     if (bytesRead > 0) {
+// UNUSED:         buffer[bytesRead] = '\0';
+// UNUSED:         QByteArray data(buffer, bytesRead);
+// UNUSED:         qLog("TerminalWidget") << "Read" << bytesRead << "bytes from PTY:" << QString::fromUtf8(data).left(100);
+// UNUSED:         processOutput(data);
+// UNUSED:     } else if (bytesRead < 0) {
+// UNUSED:         qLog("TerminalWidget") << "Error reading from PTY:" << strerror(errno);
+// UNUSED:     }
+// UNUSED: #endif
+// UNUSED: }
+// UNUSED: 
+void TerminalWidget::processOutput(const QByteArray& data) {
+    QString text = QString::fromUtf8(data);
+    appendOutput(text);
+    update();  // Trigger repaint
+}
+// UNUSED: 
+void TerminalWidget::appendOutput(const QString& text) {
+    int oldLineCount = m_lines.size();
+    
+    // Debug: Log buffer state before processing
+    static int bufferDebugCount = 0;
+    if (bufferDebugCount < 3 && text.contains('\x1b') && text.contains('\n')) {
+        qLog("TerminalWidget") << "BEFORE processing - m_outputBuffer:" << m_outputBuffer.left(50);
+        bufferDebugCount++;
+    }
+    
+    // Process text character by character to handle control codes
+    for (int i = 0; i < text.length(); ++i) {
+        QChar ch = text[i];
+        
+        // Handle special control characters
+        if (ch == '\r') {
+            // Carriage return - move cursor to beginning of current line
+            m_cursorColumn = 0;
+            continue;
+        } else if (ch == '\n') {
+            // Newline - move to next line
+            if (!m_outputBuffer.isEmpty()) {
+                // Debug: Log what we're adding to m_lines
+                static int lineDebugCount = 0;
+                if (lineDebugCount < 3 && m_outputBuffer.contains('\x1b')) {
+                    qLog("TerminalWidget") << "NEWLINE - Adding line with ANSI. Buffer length:" << m_outputBuffer.length() << "Content:" << m_outputBuffer;
+                    lineDebugCount++;
+                }
+                m_lines.append(m_outputBuffer);
+                m_outputBuffer.clear();
+            } else {
+                m_lines.append("");
+            }
+            m_cursorLine = m_lines.size();
+            m_cursorColumn = 0;
+            continue;
+        } else if (ch == '\x08') {
+            // Backspace - move cursor back one position
+            if (m_cursorColumn > 0) {
+                m_cursorColumn--;
+                // Remove character at cursor position if in buffer
+                if (m_cursorColumn < m_outputBuffer.length()) {
+                    m_outputBuffer.remove(m_cursorColumn, 1);
+                }
+            }
+            continue;
+        } else if (ch == '\x1b') {
+            // ANSI escape sequence - parse it
+            if (i + 1 < text.length() && text[i + 1] == '[') {
+                // CSI sequence
+                int j = i + 2;
+                QString params;
+                while (j < text.length() && (text[j].isDigit() || text[j] == ';')) {
+                    params += text[j];
+                    j++;
+                }
+                if (j < text.length()) {
+                    QChar command = text[j];
+                    
+                    // Parse CSI commands
+                    if (command == 'H' || command == 'f') {
+                        // Cursor position
+                        QStringList parts = params.split(';');
+                        int row = parts.isEmpty() || parts[0].isEmpty() ? 1 : parts[0].toInt();
+                        int col = parts.size() < 2 || parts[1].isEmpty() ? 1 : parts[1].toInt();
+                        m_cursorLine = qMax(0, row - 1);
+                        m_cursorColumn = qMax(0, col - 1);
+                        // Skip the entire escape sequence (don't add to buffer)
+                        i = j;
+                        continue;
+                    } else if (command == 'A') {
+                        // Cursor up
+                        int n = params.isEmpty() ? 1 : params.toInt();
+                        m_cursorLine = qMax(0, m_cursorLine - n);
+                        i = j;
+                        continue;
+                    } else if (command == 'B') {
+                        // Cursor down
+                        int n = params.isEmpty() ? 1 : params.toInt();
+                        m_cursorLine += n;
+                        i = j;
+                        continue;
+                    } else if (command == 'C') {
+                        // Cursor forward
+                        int n = params.isEmpty() ? 1 : params.toInt();
+                        m_cursorColumn += n;
+                        i = j;
+                        continue;
+                    } else if (command == 'D') {
+                        // Cursor back
+                        int n = params.isEmpty() ? 1 : params.toInt();
+                        m_cursorColumn = qMax(0, m_cursorColumn - n);
+                        i = j;
+                        continue;
+                    } else if (command == 'K') {
+                        // Erase in line
+                        if (m_cursorColumn < m_outputBuffer.length()) {
+                            m_outputBuffer = m_outputBuffer.left(m_cursorColumn);
+                        }
+                        i = j;
+                        continue;
+                    } else if (command == 'm') {
+                        // SGR (color/style) sequence - KEEP IT in the buffer for rendering!
+                        // CRITICAL: Always append to END of buffer, not at cursor position!
+                        // ANSI codes don't occupy visual space, so they shouldn't affect cursor tracking
+                        QString ansiCode = text.mid(i, j - i + 1);
+                        m_outputBuffer += ansiCode;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        
+        // Regular character - append to buffer
+        // For ANSI codes: they're already appended, don't affect cursor
+        // For regular text: append and advance cursor
+        m_outputBuffer += ch;
+        m_cursorColumn++;
+    }
+    
+    // Limit buffer size
+    while (m_lines.size() > m_maxVisibleLines * 2) {
+        m_lines.removeFirst();
+    }
+    
+    // Emit signal if line count changed
+    if (oldLineCount != m_lines.size()) {
+        emit lineCountChanged();
+    }
+    
+    if (m_autoScroll) {
+        scrollToBottom();
+    }
+    
+    // Debug: Log cursor position after processing output
+    qLog("TerminalWidget") << "After processing output - Cursor at line:" << m_cursorLine << "col:" << m_cursorColumn;
+    if (!m_outputBuffer.isEmpty()) {
+        qLog("TerminalWidget") << "  Output buffer:" << m_outputBuffer;
+        qLog("TerminalWidget") << "  Stripped buffer:" << AnsiParser::stripAnsiCodes(m_outputBuffer);
+    }
+    
+    // Force repaint to show cursor at new position
+    update();
+}
+// UNUSED: 
+// UNUSED: void TerminalWidget::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus) {
+// UNUSED:     qLog("TerminalWidget") << "Process finished with exit code:" << exitCode;
+// UNUSED:     closePty();
+// UNUSED:     emit processFinished(exitCode);
+// UNUSED: }
+// UNUSED: 
+// UNUSED: void TerminalWidget::onProcessError(QProcess::ProcessError error) {
+// UNUSED:     QString errorMsg;
+// UNUSED:     switch (error) {
+// UNUSED:         case QProcess::FailedToStart:
+// UNUSED:             errorMsg = "Failed to start process";
+// UNUSED:             break;
+// UNUSED:         case QProcess::Crashed:
+// UNUSED:             errorMsg = "Process crashed";
+// UNUSED:             break;
+// UNUSED:         case QProcess::Timedout:
+// UNUSED:             errorMsg = "Process timed out";
+// UNUSED:             break;
+// UNUSED:         default:
+// UNUSED:             errorMsg = "Process error occurred";
+// UNUSED:             break;
+// UNUSED:     }
+// UNUSED:     
+// UNUSED:     qWarning() << "Process error:" << errorMsg;
+// UNUSED:     emit processError(errorMsg);
+// UNUSED: }
+// UNUSED: 
+// UNUSED: void TerminalWidget::clear() {
+// UNUSED:     m_lines.clear();
+// UNUSED:     m_outputBuffer.clear();
+// UNUSED:     m_scrollOffset = 0;
+// UNUSED:     m_cursorLine = 0;
+// UNUSED:     m_cursorColumn = 0;
+// UNUSED:     emit lineCountChanged();
+// UNUSED:     emit scrollOffsetChanged();
+// UNUSED:     update();
+// UNUSED: }
+// UNUSED: 
+void TerminalWidget::copyToClipboard() {
+    QString allText = m_lines.join("\n");
+    if (!m_outputBuffer.isEmpty()) {
+        allText += "\n" + m_outputBuffer;
+    }
+    
+    QClipboard* clipboard = QGuiApplication::clipboard();
+    clipboard->setText(allText);
+}
+
+void TerminalWidget::sendText(const QString& text) {
+#ifdef Q_OS_UNIX
+    if (m_processMasterFd >= 0) {
+        QByteArray data = text.toUtf8();
+        ssize_t written = write(m_processMasterFd, data.constData(), data.size());
+        if (written < 0) {
+            qWarning() << "Failed to write to PTY:" << strerror(errno);
+        }
+    } else {
+        qLog("TerminalWidget") << "No process master FD set, cannot send input";
+    }
+#endif
+}
+
+void TerminalWidget::scrollToBottom() {
+    int totalLines = m_lines.size() + (m_outputBuffer.isEmpty() ? 0 : 1);
+    int visibleLines = visibleLineCount();
+    m_scrollOffset = qMax(0, totalLines - visibleLines);
+    update();
+}
+
+void TerminalWidget::displayOutput(const QString& text) {
+    processOutput(text.toUtf8());
+    update();
+}
+
+void TerminalWidget::setProcessMasterFd(int masterFd) {
+    m_processMasterFd = masterFd;
+    qLog("TerminalWidget") << "Process master FD set to:" << masterFd;
+}
+
+void TerminalWidget::setColorScheme(const QString& scheme) {
+    if (m_colorScheme != scheme) {
+        m_colorScheme = scheme;
+        emit colorSchemeChanged();
+        update();
+    }
+}
+
+void TerminalWidget::setFontSize(int size) {
+    if (m_fontSize != size) {
+        m_fontSize = size;
+        m_font.setPointSize(size);
+        updateMetrics();
+        emit fontSizeChanged();
+        update();
+    }
+}
+
+void TerminalWidget::setAutoScroll(bool enabled) {
+    if (m_autoScroll != enabled) {
+        m_autoScroll = enabled;
+        emit autoScrollChanged();
+    }
+}
+
+void TerminalWidget::setScriptPath(const QString& path) {
+    if (m_scriptPath != path) {
+        m_scriptPath = path;
+        emit scriptPathChanged();
+    }
+}
+
+void TerminalWidget::setScrollOffset(int offset) {
+    int maxScroll = qMax(0, m_lines.size() - visibleLineCount());
+    int newOffset = qBound(0, offset, maxScroll);
+    
+    if (m_scrollOffset != newOffset) {
+        m_scrollOffset = newOffset;
+        
+        // Disable auto-scroll when manually scrolling
+        if (newOffset < maxScroll) {
+            m_autoScroll = false;
+            emit autoScrollChanged();
+        }
+        
+        emit scrollOffsetChanged();
+        update();
+    }
+}
+
+void TerminalWidget::paint(QPainter *painter) {
+    QColor bgColor = m_colorScheme == "dark" ? QColor(30, 30, 30) : QColor(255, 255, 255);
+    QColor fgColor = m_colorScheme == "dark" ? QColor(200, 200, 200) : QColor(0, 0, 0);
+    QColor selectionBg = m_colorScheme == "dark" ? QColor(70, 130, 180, 100) : QColor(173, 216, 230, 150);
+    
+    painter->fillRect(boundingRect(), bgColor);
+    painter->setFont(m_font);
+    
+    // Draw selection highlight first
+    if (m_selectionStartLine >= 0 && m_selectionEndLine >= 0) {
+        int startLine = qMin(m_selectionStartLine, m_selectionEndLine);
+        int endLine = qMax(m_selectionStartLine, m_selectionEndLine);
+        int startCol = (m_selectionStartLine <= m_selectionEndLine) ? m_selectionStartCol : m_selectionEndCol;
+        int endCol = (m_selectionStartLine <= m_selectionEndLine) ? m_selectionEndCol : m_selectionStartCol;
+        
+        if (startLine == endLine && startCol > endCol) {
+            qSwap(startCol, endCol);
+        }
+        
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(selectionBg);
+        
+        for (int line = startLine; line <= endLine; ++line) {
+            if (line < m_scrollOffset || line >= m_scrollOffset + visibleLineCount()) {
+                continue; // Not visible
+            }
+            
+            int visualLine = line - m_scrollOffset;
+            qreal y = visualLine * m_lineHeight + 5;
+            
+            if (line == startLine && line == endLine) {
+                // Single line selection
+                qreal x1 = startCol * m_charWidth + 5;
+                qreal x2 = endCol * m_charWidth + 5;
+                painter->drawRect(QRectF(x1, y, x2 - x1, m_lineHeight));
+            } else if (line == startLine) {
+                // First line
+                qreal x = startCol * m_charWidth + 5;
+                painter->drawRect(QRectF(x, y, width() - x - 10, m_lineHeight));
+            } else if (line == endLine) {
+                // Last line
+                qreal x = endCol * m_charWidth + 5;
+                painter->drawRect(QRectF(5, y, x - 5, m_lineHeight));
+            } else {
+                // Middle lines
+                painter->drawRect(QRectF(5, y, width() - 10, m_lineHeight));
+            }
+        }
+        
+        painter->restore();
+    }
+    
+    // Draw text with ANSI color support
+    painter->save();
+    painter->setFont(m_font);
+    
+    // Helper to draw a line with ANSI color parsing
+    auto drawColoredLine = [&](const QString& line, qreal y) {
+        // Debug: Check if line contains ANSI codes
+        static int debugCount = 0;
+        if (debugCount < 3 && line.contains('\x1b')) {
+            qLog("TerminalWidget") << "drawColoredLine called with ANSI codes, line length:" << line.length() << "First 100 chars:" << line.left(100);
+            debugCount++;
+        }
+        
+        qreal x = 5;
+        QColor currentColor = fgColor;
+        bool bold = false;
+        
+        int i = 0;
+        QString segment;
+        
+        while (i < line.length()) {
+            if (line[i] == '\x1b' && i + 1 < line.length() && line[i + 1] == '[') {
+                // Draw accumulated segment
+                if (!segment.isEmpty()) {
+                    painter->setPen(currentColor);
+                    QFont font = m_font;
+                    if (bold) font.setBold(true);
+                    painter->setFont(font);
+                    painter->drawText(QPointF(x, y + m_lineHeight - 4), segment);
+                    x += painter->fontMetrics().horizontalAdvance(segment);
+                    segment.clear();
+                }
+                
+                // Parse ANSI escape sequence
+                int j = i + 2;
+                QString params;
+                while (j < line.length() && (line[j].isDigit() || line[j] == ';')) {
+                    params += line[j];
+                    j++;
+                }
+                
+                if (j < line.length() && line[j] == 'm') {
+                    // SGR (color) sequence
+                    QStringList codes = params.split(';', Qt::SkipEmptyParts);
+                    for (const QString& code : codes) {
+                        int colorCode = code.toInt();
+                        if (colorCode == 0) {
+                            // Reset
+                            currentColor = fgColor;
+                            bold = false;
+                        } else if (colorCode == 1) {
+                            bold = true;
+                        } else if (colorCode >= 30 && colorCode <= 37) {
+                            // Foreground colors
+                            static const QColor colors[] = {
+                                QColor(0, 0, 0),       // 30: Black
+                                QColor(205, 49, 49),   // 31: Red
+                                QColor(13, 188, 121),  // 32: Green
+                                QColor(229, 229, 16),  // 33: Yellow
+                                QColor(36, 114, 200),  // 34: Blue
+                                QColor(188, 63, 188),  // 35: Magenta
+                                QColor(17, 168, 205),  // 36: Cyan
+                                QColor(229, 229, 229)  // 37: White
+                            };
+                            currentColor = colors[colorCode - 30];
+                        } else if (colorCode >= 90 && colorCode <= 97) {
+                            // Bright foreground colors
+                            static const QColor brightColors[] = {
+                                QColor(102, 102, 102), // 90: Bright Black
+                                QColor(241, 76, 76),   // 91: Bright Red
+                                QColor(35, 209, 139),  // 92: Bright Green
+                                QColor(245, 245, 67),  // 93: Bright Yellow
+                                QColor(59, 142, 234),  // 94: Bright Blue
+                                QColor(214, 112, 214), // 95: Bright Magenta
+                                QColor(41, 184, 219),  // 96: Bright Cyan
+                                QColor(255, 255, 255)  // 97: Bright White
+                            };
+                            currentColor = brightColors[colorCode - 90];
+                        }
+                    }
+                }
+                
+                i = j + 1;
+            } else {
+                segment += line[i];
+                i++;
+            }
+        }
+        
+        // Draw remaining segment
+        if (!segment.isEmpty()) {
+            painter->setPen(currentColor);
+            QFont font = m_font;
+            if (bold) font.setBold(true);
+            painter->setFont(font);
+            painter->drawText(QPointF(x, y + m_lineHeight - 4), segment);
+        }
+    };
+    
+    int visibleLines = visibleLineCount();
+    int startLine = m_scrollOffset;
+    int endLine = qMin(startLine + visibleLines, m_lines.size());
+    
+    qreal y = 5;
+    
+    // Draw complete lines
+    for (int i = startLine; i < endLine; ++i) {
+        drawColoredLine(m_lines[i], y);
+        y += m_lineHeight;
+    }
+    
+    // Draw incomplete line from buffer
+    if (!m_outputBuffer.isEmpty()) {
+        drawColoredLine(m_outputBuffer, y);
+    }
+    
+    painter->restore();
+    
+    // Draw cursor if process FD is set, we have focus, and cursor is visible (blinking)
+    if (m_processMasterFd >= 0 && hasFocus() && m_cursorVisible) {
+        int cursorVisualLine = m_cursorLine - m_scrollOffset;
+        
+        // Only draw if cursor is in visible area
+        if (cursorVisualLine >= 0 && cursorVisualLine < visibleLines) {
+            qreal cursorX = m_cursorColumn * m_charWidth + 5;
+            qreal cursorY = cursorVisualLine * m_lineHeight + 5;
+            
+            // Draw blinking cursor (block style)
+            painter->save();
+            painter->setPen(Qt::NoPen);
+            
+            // Use a semi-transparent cursor for better visibility
+            QColor cursorColor = m_colorScheme == "dark" ? QColor(200, 200, 200, 180) : QColor(0, 0, 0, 180);
+            painter->setBrush(cursorColor);
+            
+            // Draw cursor as a block
+            painter->drawRect(QRectF(cursorX, cursorY, m_charWidth, m_lineHeight));
+            
+            painter->restore();
+        }
+    }
+}
+
+void TerminalWidget::onCursorBlink() {
+    // Toggle cursor visibility for blinking effect
+    m_cursorVisible = !m_cursorVisible;
+    update();  // Trigger repaint
+}
+
+void TerminalWidget::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) {
+    QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    
+    // Calculate old visible line count before updating metrics
+    int oldVisibleLines = qMax(1, static_cast<int>(oldGeometry.height() / m_lineHeight));
+    
+    updateMetrics();
+    
+    // Emit signal if visible line count changed
+    int newVisibleLines = visibleLineCount();
+    if (oldVisibleLines != newVisibleLines) {
+        emit visibleLineCountChanged();
+    }
+    
+#ifdef Q_OS_UNIX
+    // Update PTY window size dynamically based on actual terminal size
+    if (m_processMasterFd >= 0) {
+        struct winsize ws;
+        ws.ws_row = visibleLineCount();
+        ws.ws_col = qMax(1, static_cast<int>((newGeometry.width() - 10) / m_charWidth));  // Calculate actual columns
+        ws.ws_xpixel = newGeometry.width();
+        ws.ws_ypixel = newGeometry.height();
+        
+        if (ioctl(m_processMasterFd, TIOCSWINSZ, &ws) == 0) {
+            qLog("TerminalWidget") << "Updated terminal size: rows=" << ws.ws_row << "cols=" << ws.ws_col;
+        }
+    }
+#endif
+}
+
+void TerminalWidget::keyPressEvent(QKeyEvent *event) {
+    qLog("TerminalWidget") << "Key press event received:" << event->key() << "text:" << event->text();
+    
+    if (m_processMasterFd < 0) {
+        qLog("TerminalWidget") << "No process FD set, ignoring key event";
+        return;
+    }
+    
+    QString text = event->text();
+    
+    // Handle special keys
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        qLog("TerminalWidget") << "Sending Enter/Return";
+        sendText("\n");
+        event->accept();
+    } else if (event->key() == Qt::Key_Backspace) {
+        qLog("TerminalWidget") << "Sending Backspace";
+        sendText("\x7f");  // DEL character
+        event->accept();
+    } else if (event->key() == Qt::Key_Tab) {
+        qLog("TerminalWidget") << "Sending Tab";
+        sendText("\t");
+        event->accept();
+    } else if (event->key() == Qt::Key_Escape) {
+        qLog("TerminalWidget") << "Sending Escape";
+        sendText("\x1b");
+        event->accept();
+    }
+    // Arrow keys and navigation
+    else if (event->key() == Qt::Key_Up) {
+        qLog("TerminalWidget") << "Sending Up Arrow";
+        sendText("\x1b[A");
+        event->accept();
+    } else if (event->key() == Qt::Key_Down) {
+        qLog("TerminalWidget") << "Sending Down Arrow";
+        sendText("\x1b[B");
+        event->accept();
+    } else if (event->key() == Qt::Key_Right) {
+        qLog("TerminalWidget") << "Sending Right Arrow";
+        sendText("\x1b[C");
+        event->accept();
+    } else if (event->key() == Qt::Key_Left) {
+        qLog("TerminalWidget") << "Sending Left Arrow";
+        sendText("\x1b[D");
+        event->accept();
+    } else if (event->key() == Qt::Key_Home) {
+        qLog("TerminalWidget") << "Sending Home";
+        sendText("\x1b[H");
+        event->accept();
+    } else if (event->key() == Qt::Key_End) {
+        qLog("TerminalWidget") << "Sending End";
+        sendText("\x1b[F");
+        event->accept();
+    } else if (event->key() == Qt::Key_PageUp) {
+        qLog("TerminalWidget") << "Sending Page Up";
+        sendText("\x1b[5~");
+        event->accept();
+    } else if (event->key() == Qt::Key_PageDown) {
+        qLog("TerminalWidget") << "Sending Page Down";
+        sendText("\x1b[6~");
+        event->accept();
+    } else if (event->key() == Qt::Key_Delete) {
+        qLog("TerminalWidget") << "Sending Delete";
+        sendText("\x1b[3~");
+        event->accept();
+    } else if (event->modifiers() & Qt::ControlModifier) {
+        // Handle Ctrl+key combinations
+        if (event->key() == Qt::Key_A) {
+            qLog("TerminalWidget") << "Sending Ctrl+A (beginning of line)";
+            sendText("\x01");
+            event->accept();
+        } else if (event->key() == Qt::Key_C) {
+            qLog("TerminalWidget") << "Sending Ctrl+C (interrupt)";
+            sendText("\x03");
+            event->accept();
+        } else if (event->key() == Qt::Key_D) {
+            qLog("TerminalWidget") << "Sending Ctrl+D (EOF)";
+            sendText("\x04");
+            event->accept();
+        } else if (event->key() == Qt::Key_E) {
+            qLog("TerminalWidget") << "Sending Ctrl+E (end of line)";
+            sendText("\x05");
+            event->accept();
+        } else if (event->key() == Qt::Key_K) {
+            qLog("TerminalWidget") << "Sending Ctrl+K (kill line)";
+            sendText("\x0b");
+            event->accept();
+        } else if (event->key() == Qt::Key_L) {
+            qLog("TerminalWidget") << "Sending Ctrl+L (clear screen)";
+            sendText("\x0c");
+            event->accept();
+        } else if (event->key() == Qt::Key_R) {
+            qLog("TerminalWidget") << "Sending Ctrl+R (reverse search)";
+            sendText("\x12");
+            event->accept();
+        } else if (event->key() == Qt::Key_U) {
+            qLog("TerminalWidget") << "Sending Ctrl+U (kill line backwards)";
+            sendText("\x15");
+            event->accept();
+        } else if (event->key() == Qt::Key_W) {
+            qLog("TerminalWidget") << "Sending Ctrl+W (kill word)";
+            sendText("\x17");
+            event->accept();
+        } else if (event->key() == Qt::Key_Z) {
+            qLog("TerminalWidget") << "Sending Ctrl+Z (suspend)";
+            sendText("\x1a");
+            event->accept();
+        }
+    } else if (!text.isEmpty()) {
+        qLog("TerminalWidget") << "Sending text:" << text;
+        sendText(text);
+        event->accept();
+    }
+}
+
+void TerminalWidget::mousePressEvent(QMouseEvent *event) {
+    qLog("TerminalWidget") << "Mouse press at:" << event->pos();
+    
+    // CRITICAL: Force active focus to enable keyboard input
+    setFocus(true);
+    forceActiveFocus();
+    qLog("TerminalWidget") << "Terminal active focus requested. Has focus:" << hasFocus() << "Has active focus:" << hasActiveFocus();
+    
+    if (event->button() == Qt::LeftButton) {
+        m_isSelecting = true;
+        m_selectionStart = event->pos();
+        posToLineCol(event->pos(), m_selectionStartLine, m_selectionStartCol);
+        m_selectionEndLine = m_selectionStartLine;
+        m_selectionEndCol = m_selectionStartCol;
+        qLog("TerminalWidget") << "Selection started at line:" << m_selectionStartLine << "col:" << m_selectionStartCol;
+        update();
+        event->accept();  // Accept the event to receive move/release events
+        return;
+    }
+    
+    QQuickPaintedItem::mousePressEvent(event);
+}
+
+void TerminalWidget::mouseMoveEvent(QMouseEvent *event) {
+    if (m_isSelecting && (event->buttons() & Qt::LeftButton)) {
+        m_selectionEnd = event->pos();
+        posToLineCol(event->pos(), m_selectionEndLine, m_selectionEndCol);
+        qLog("TerminalWidget") << "Selection updated to line:" << m_selectionEndLine << "col:" << m_selectionEndCol;
+        update();
+        event->accept();
+        return;
+    }
+    
+    QQuickPaintedItem::mouseMoveEvent(event);
+}
+
+void TerminalWidget::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && m_isSelecting) {
+        m_isSelecting = false;
+        
+        // Copy selected text to clipboard automatically on release
+        QString selectedText = getSelectedText();
+        qLog("TerminalWidget") << "Selection finished. Text length:" << selectedText.length();
+        if (!selectedText.isEmpty()) {
+            QClipboard* clipboard = QGuiApplication::clipboard();
+            clipboard->setText(selectedText);
+            qLog("TerminalWidget") << "Copied to clipboard:" << selectedText.left(50);
+        }
+        event->accept();
+        return;
+    }
+    
+    QQuickPaintedItem::mouseReleaseEvent(event);
+}
+
+void TerminalWidget::wheelEvent(QWheelEvent *event) {
+    // Disable auto-scroll when user manually scrolls
+    if (event->angleDelta().y() != 0) {
+        m_autoScroll = false;
+        emit autoScrollChanged();
+    }
+    
+    // Scroll by 3 lines per wheel step
+    int delta = event->angleDelta().y() / 120; // Standard wheel delta is 120
+    m_scrollOffset = qMax(0, qMin(m_scrollOffset - (delta * 3), 
+                                  qMax(0, m_lines.size() - visibleLineCount())));
+    
+    update();
+    event->accept();
+}
+
+void TerminalWidget::updateMetrics() {
+    QFontMetrics metrics(m_font);
+    m_lineHeight = metrics.height();
+    m_charWidth = metrics.horizontalAdvance('X');
+}
+
+int TerminalWidget::visibleLineCount() const {
+    return qMax(1, static_cast<int>(height() / m_lineHeight));
+}
+
+void TerminalWidget::ensureCursorVisible() {
+    // Implement cursor visibility logic if needed
+}
+
+QColor TerminalWidget::getColorForScheme(const QString& colorName) const {
+    // Implement color scheme logic if needed
+    return QColor(200, 200, 200);
+}
+
+void TerminalWidget::posToLineCol(const QPointF& pos, int& line, int& col) const {
+    // Convert pixel position to line/column
+    line = m_scrollOffset + static_cast<int>(pos.y() / m_lineHeight);
+    col = static_cast<int>(pos.x() / m_charWidth);
+    
+    // Clamp to valid ranges
+    line = qBound(0, line, m_lines.size() - 1);
+    if (line >= 0 && line < m_lines.size()) {
+        col = qBound(0, col, m_lines[line].length());
+    } else {
+        col = 0;
+    }
+}
+
+QString TerminalWidget::getSelectedText() const {
+    if (m_selectionStartLine < 0 || m_selectionEndLine < 0) {
+        return QString();
+    }
+    
+    // Ensure start is before end
+    int startLine = qMin(m_selectionStartLine, m_selectionEndLine);
+    int endLine = qMax(m_selectionStartLine, m_selectionEndLine);
+    int startCol = (m_selectionStartLine <= m_selectionEndLine) ? m_selectionStartCol : m_selectionEndCol;
+    int endCol = (m_selectionStartLine <= m_selectionEndLine) ? m_selectionEndCol : m_selectionStartCol;
+    
+    // If on same line, swap columns if needed
+    if (startLine == endLine && startCol > endCol) {
+        qSwap(startCol, endCol);
+    }
+    
+    QString result;
+    
+    for (int line = startLine; line <= endLine && line < m_lines.size(); ++line) {
+        const QString& lineText = m_lines[line];
+        
+        if (line == startLine && line == endLine) {
+            // Selection within single line
+            int start = qBound(0, startCol, lineText.length());
+            int len = qBound(0, endCol - startCol, lineText.length() - start);
+            result = lineText.mid(start, len);
+        } else if (line == startLine) {
+            // First line of multi-line selection
+            int start = qBound(0, startCol, lineText.length());
+            result = lineText.mid(start);
+        } else if (line == endLine) {
+            // Last line of multi-line selection
+            if (!result.isEmpty()) result += "\n";
+            int len = qBound(0, endCol, lineText.length());
+            result += lineText.left(len);
+        } else {
+            // Middle lines
+            if (!result.isEmpty()) result += "\n";
+            result += lineText;
+        }
+    }
+    
+    return result;
+}
